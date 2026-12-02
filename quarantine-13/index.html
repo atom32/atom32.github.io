@@ -270,14 +270,30 @@ function battleShake(s) {
   return s.shake>0?[Math.sin(s.time*172)*s.shake,Math.cos(s.time*137)*s.shake*.55]:[0,0];
 }
 
-module.exports={playerPose,muzzlePosition,battleShake,bodyWidth,bodyHeight,weaponWidth,weaponHeight};
+function enemyPose(e,time) {
+  const runner=e.kind==='runner',heavy=e.kind==='brute'||e.kind==='alpha';
+  const dir=Math.cos(e.angle)>=0?1:-1;
+  const walk=Math.sin(e.gait??e.phase??0)*(e.motion||0);
+  const idle=Math.sin(time*3+(e.phase||0))*.47,attack=(e.lunge||0)/.28;
+  const pitch=(runner?6+walk:heavy?2+walk*1.5:3)+attack*(heavy?7:4);
+  const shoulder=(heavy||runner?-22:-19)+idle+Math.abs(walk)*1.35+attack*2.2;
+  return {
+    runner,heavy,dir,walk,attack,pitch,shoulder,size:e.r/12,
+    hip:(heavy?-9:-10)+Math.abs(walk)*.8,
+    width:heavy?10:runner?5:6,
+    leg:runner?6:heavy?3.4:4.2,
+    headX:pitch+2+(heavy?walk*2:0),headY:shoulder-6+(heavy?1:0)
+  };
+}
+
+module.exports={playerPose,muzzlePosition,battleShake,enemyPose,bodyWidth,bodyHeight,weaponWidth,weaponHeight};
 
 },
 "./combat": function(require, module) {
 'use strict';
 
 const {W,H}=require('./content');
-const {playerPose,muzzlePosition,battleShake}=require('./pose');
+const {playerPose,muzzlePosition,battleShake,enemyPose}=require('./pose');
 const {builds,tasks,upgrades,swarms,shuffle,makeMission,supplyDelay}=require('./run');
 const TOTAL_WAVES=8, bulletSpeed=710;
 const clamp=(value,min,max)=>Math.max(min,Math.min(max,value));
@@ -467,17 +483,35 @@ function findTarget() {
   }
   return target;
 }
+function circleImpact(x,y,dx,dy,length,cx,cy,r) {
+  const rx=cx-x,ry=cy-y;
+  const along=rx*dx+ry*dy,lateral=rx*dy-ry*dx;
+  if(Math.abs(lateral)>r) return Infinity;
+  const chord=Math.sqrt(r*r-lateral*lateral);
+  return along+chord<0?Infinity:Math.max(0,(along-chord)/length);
+}
+function projectedEnemyImpact(e,x,y,dx,dy,length) {
+  const endX=x+dx*length,endY=y+dy*length;
+  if(Math.max(x,endX)<e.x-e.r*3||Math.min(x,endX)>e.x+e.r*3||
+    Math.max(y,endY)<e.y-e.r*3.5||Math.min(y,endY)>e.y+e.r*.6) return Infinity;
+  const {dir,size,pitch,shoulder,hip,width,headX,headY,walk,leg}=enemyPose(e,state.time);
+  const localX=(x-e.x)*dir/size,localY=(y-e.y)/size,localDX=dx*dir,localLength=length/size;
+  return Math.min(
+    circleImpact(localX,localY,localDX,dy,localLength,headX+.5,headY,7),
+    circleImpact(localX,localY,localDX,dy,localLength,pitch*.76,shoulder+5,width+.9),
+    circleImpact(localX,localY,localDX,dy,localLength,1.5+pitch*.32,hip-1,width),
+    circleImpact(localX,localY,localDX,dy,localLength,walk*leg-5,-3-Math.max(0,walk)*3.5,5),
+    circleImpact(localX,localY,localDX,dy,localLength,2-walk*leg,-3-Math.max(0,-walk)*3,5)
+  );
+}
 function advanceBullet(b,length) {
   const nextX=b.x+b.dx*length,nextY=b.y+b.dy*length;
   const wallTime=segmentWall(b.x,b.y,nextX,nextY);
   const targets=[];
   for (const e of state.enemies) {
     if(e.hp<=0||b.hits.includes(e)) continue;
-    const along=(e.x-b.x)*b.dx+(e.y-b.y)*b.dy, lateral=(e.x-b.x)*b.dy-(e.y-b.y)*b.dx;
-    if (Math.abs(lateral)>e.r) continue;
-    const chord=Math.sqrt(e.r*e.r-lateral*lateral);
-    if (along+chord<0) continue;
-    const t=Math.max(0,(along-chord)/length);
+    const t=b.projected?projectedEnemyImpact(e,b.x+b.offsetX,b.y+b.offsetY,b.dx,b.dy,length):
+      circleImpact(b.x,b.y,b.dx,b.dy,length,e.x,e.y,e.r);
     if(t<=1&&t<wallTime) targets.push({e,t});
   }
   targets.sort((left,right)=>left.t-right.t);
@@ -509,13 +543,13 @@ function fire(cursor) {
   for(let i=0;i<spec.pellets;i++) {
     const spread=spec.pellets>1?i/(spec.pellets-1)-.5:Math.random()-.5;
     const a=heading+spread*spec.spread, dx=Math.cos(a),dy=Math.sin(a);
-    const bullet={x:p.x+dx*11,y:p.y+dy*11,dx,dy,travel:0,
+    const x=p.x+dx*11,y=p.y+dy*11;
+    const bullet={x,y,dx,dy,travel:0,projected:!!cursor,
+      offsetX:muzzle.x-(x+dx*barrelTravel),offsetY:muzzle.y-(y+dy*barrelTravel),
       life:spec.range-barrelTravel/bulletSpeed,damage:spec.damage*runStats.damage,pierce:spec.pierce||0,hits:[],color:spec.color};
     // Sweep from the grip to the muzzle so close targets and cover still stop the shot.
     if(barrelTravel>0) advanceBullet(bullet,barrelTravel);
     if(bullet.life<=0) continue;
-    bullet.offsetX=muzzle.x-bullet.x;
-    bullet.offsetY=muzzle.y-bullet.y;
     state.bullets.push(bullet);
   }
   if(gun.ammo===0) reload();
@@ -1033,7 +1067,7 @@ module.exports={createCombat,W,H,TOTAL_WAVES,clamp,format,distance};
 
 const {W,H}=require('./combat');
 const {builds,supplyDelay}=require('./run');
-const {playerPose,battleShake,bodyWidth,bodyHeight,weaponWidth,weaponHeight}=require('./pose');
+const {playerPose,battleShake,enemyPose,bodyWidth,bodyHeight,weaponWidth,weaponHeight}=require('./pose');
 
 const INK='#0d151d';
 const wallHeight={cargo:25,barrier:9,crate:14,plants:8,train:28,shed:32,fence:22,rack:20,pillar:38,booth:28};
@@ -1448,14 +1482,9 @@ function drawPlayer(g,p,hero,time,sprites,cursor) {
 }
 
 function drawEnemy(g,e,time) {
-  const {kind,r}=e,runner=kind==='runner',heavy=kind==='brute'||kind==='alpha';
-  const dir=Math.cos(e.angle)>=0?1:-1;
+  const {kind,r}=e;
+  const {runner,heavy,dir,walk,attack,pitch,shoulder,size,hip,width,leg,headX,headY}=enemyPose(e,time);
   const away=Math.sin(e.angle)<-.6;
-  const walk=Math.sin(e.gait??e.phase??0)*(e.motion||0);
-  const idle=Math.sin(time*3+(e.phase||0))*.47,attack=(e.lunge||0)/.28;
-  const pitch=(runner?6+walk:heavy?2+walk*1.5:3)+attack*(heavy?7:4);
-  const size=r/12;
-  const leg=runner?6:heavy?3.4:4.2;
   ellipse(g,e.x+3,e.y+1,r+5,r*.55,'#0b131bcc');
   if(e.slow>0) badge(g,e.x,e.y,'#aecebf',r+4,1.8);
   g.save();g.translate(e.x,e.y);g.scale(dir*size,size);
@@ -1463,11 +1492,7 @@ function drawEnemy(g,e,time) {
   const coat=light(e.flash>0?'#f0c4a0':e.coat||'#697651',.06);
   const skin=light(e.flash>0?'#f4e6b4':e.skin||'#919e70',.05);
   const shade=deep(coat,.46),flesh=deep(skin,.3),glint=light(coat,.3);
-  const shoulder=(heavy?-22:runner?-22:-19)+idle+Math.abs(walk)*1.35+attack*2.2;
-  const hip=(heavy?-9:-10)+Math.abs(walk)*.8;
-  const width=heavy?10:runner?5:6;
   const reach=runner?14:heavy?11:10;
-  const headX=pitch+2+(heavy?walk*2:0),headY=shoulder-6+(heavy?1:0);
   const liftBack=Math.max(0,walk)*3.5,liftFront=Math.max(0,-walk)*3;
   limb(g,[[-3,hip],[-6,-5-liftBack],[walk*leg-5,1-liftBack]],'#3f3b45',heavy?6:4);
   boot(g,walk*leg-5,1-liftBack,1,'#24282e');
